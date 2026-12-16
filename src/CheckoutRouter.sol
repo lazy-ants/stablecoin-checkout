@@ -2,12 +2,16 @@
 pragma solidity ^0.8.26;
 
 import {Admin} from "./access/Admin.sol";
+import {IERC20} from "./interfaces/IERC20.sol";
+import {SafeTransfer} from "./libraries/SafeTransfer.sol";
 
 /// @notice Merchant checkout for ERC-20 stablecoins. A merchant opens an order with a fixed token
 /// and amount, a payer settles it exactly once, and the funds wait in escrow until the refund
 /// window closes.
 /// @dev NOT AUDITED. See SECURITY.md for the trust assumptions and known limitations.
 contract CheckoutRouter is Admin {
+    using SafeTransfer for address;
+
     enum Status {
         None,
         Open,
@@ -41,6 +45,11 @@ contract CheckoutRouter is Admin {
 
     mapping(bytes32 key => Order) private _orders;
 
+    /// @notice Sum of the funds held for paid, unsettled orders, per token.
+    mapping(address token => uint256) public totalEscrowed;
+
+    uint256 private _lock = 1;
+
     error InvalidFee();
     error InvalidRefundWindow();
     error NotRegistered();
@@ -48,6 +57,11 @@ contract CheckoutRouter is Admin {
     error InvalidOrder();
     error OrderExists();
     error OrderNotOpen(Status status);
+    error OrderExpired();
+    error TokenMismatch();
+    error AmountMismatch();
+    error FeeOnTransferToken();
+    error Reentrancy();
 
     event MerchantRegistered(address indexed merchant, address indexed payout);
     event PayoutUpdated(address indexed merchant, address indexed payout);
@@ -59,6 +73,22 @@ contract CheckoutRouter is Admin {
         uint64 expiresAt
     );
     event OrderCancelled(address indexed merchant, bytes32 indexed orderId);
+    event OrderPaid(
+        address indexed merchant,
+        bytes32 indexed orderId,
+        address indexed payer,
+        address token,
+        uint256 amount,
+        uint16 feeBps,
+        uint64 settleAfter
+    );
+
+    modifier nonReentrant() {
+        if (_lock != 1) revert Reentrancy();
+        _lock = 2;
+        _;
+        _lock = 1;
+    }
 
     constructor(address initialOwner, address feeRecipient_, uint16 feeBps_, uint64 refundWindow_)
         Admin(initialOwner)
@@ -115,6 +145,49 @@ contract CheckoutRouter is Admin {
         if (order.status != Status.Open) revert OrderNotOpen(order.status);
         order.status = Status.Cancelled;
         emit OrderCancelled(msg.sender, orderId);
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Payment
+    // -------------------------------------------------------------------------------------------
+
+    /// @notice Pays an open order from the caller's balance. The caller must have approved this
+    /// contract for `amount`. `token` and `amount` must match the order exactly, so a payer is
+    /// never charged something other than what they saw.
+    function pay(address merchant, bytes32 orderId, address token, uint256 amount)
+        external
+        nonReentrant
+        whenNotPaused
+    {
+        _pay(msg.sender, merchant, orderId, token, amount);
+    }
+
+    function _pay(address payer, address merchant, bytes32 orderId, address token, uint256 amount)
+        internal
+    {
+        Order storage order = _orders[orderKey(merchant, orderId)];
+        if (order.status != Status.Open) revert OrderNotOpen(order.status);
+        if (block.timestamp > order.expiresAt) revert OrderExpired();
+        if (token != order.token) revert TokenMismatch();
+        if (amount != order.amount) revert AmountMismatch();
+
+        uint64 settleAfter = uint64(block.timestamp) + refundWindow;
+        order.status = Status.Paid;
+        order.payer = payer;
+        order.settleAfter = settleAfter;
+        order.feeBps = feeBps;
+        totalEscrowed[token] += amount;
+
+        _pull(token, payer, amount);
+        emit OrderPaid(merchant, orderId, payer, token, amount, feeBps, settleAfter);
+    }
+
+    /// @dev Rejects tokens that deliver less than requested (fee-on-transfer, rebasing on
+    /// transfer), because escrow accounting assumes the full amount arrived.
+    function _pull(address token, address from, uint256 amount) private {
+        uint256 before = IERC20(token).balanceOf(address(this));
+        token.safeTransferFrom(from, address(this), amount);
+        if (IERC20(token).balanceOf(address(this)) - before != amount) revert FeeOnTransferToken();
     }
 
     // -------------------------------------------------------------------------------------------
