@@ -62,6 +62,8 @@ contract CheckoutRouter is Admin {
     error AmountMismatch();
     error FeeOnTransferToken();
     error Reentrancy();
+    error RefundWindowClosed();
+    error RefundWindowOpen();
 
     event MerchantRegistered(address indexed merchant, address indexed payout);
     event PayoutUpdated(address indexed merchant, address indexed payout);
@@ -81,6 +83,18 @@ contract CheckoutRouter is Admin {
         uint256 amount,
         uint16 feeBps,
         uint64 settleAfter
+    );
+
+    event OrderRefunded(
+        address indexed merchant, bytes32 indexed orderId, address indexed payer, uint256 amount
+    );
+    event OrderSettled(
+        address indexed merchant,
+        bytes32 indexed orderId,
+        address payout,
+        uint256 net,
+        address feeRecipient,
+        uint256 fee
     );
 
     modifier nonReentrant() {
@@ -188,6 +202,60 @@ contract CheckoutRouter is Admin {
         uint256 before = IERC20(token).balanceOf(address(this));
         token.safeTransferFrom(from, address(this), amount);
         if (IERC20(token).balanceOf(address(this)) - before != amount) revert FeeOnTransferToken();
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Refund and settlement
+    // -------------------------------------------------------------------------------------------
+
+    /// @notice Returns the full payment to the payer. Only the merchant can do this, and only while
+    /// the refund window is open. No fee is charged on a refunded order. Works while paused, so
+    /// an emergency stop never traps a payer's money.
+    function refund(bytes32 orderId) external nonReentrant {
+        Order storage order = _orders[orderKey(msg.sender, orderId)];
+        if (order.status != Status.Paid) revert OrderNotOpen(order.status);
+        if (block.timestamp >= order.settleAfter) revert RefundWindowClosed();
+
+        address token = order.token;
+        address payer = order.payer;
+        uint256 amount = order.amount;
+        order.status = Status.Refunded;
+        totalEscrowed[token] -= amount;
+
+        token.safeTransfer(payer, amount);
+        emit OrderRefunded(msg.sender, orderId, payer, amount);
+    }
+
+    /// @notice Releases the escrow of a paid order once its refund window has closed: the fee goes
+    /// to the fee recipient and the remainder to the merchant payout, in one transaction. Anyone
+    /// may call this; the recipients are fixed by state, not by the caller.
+    function settle(address merchant, bytes32 orderId) external nonReentrant {
+        Order storage order = _orders[orderKey(merchant, orderId)];
+        if (order.status != Status.Paid) revert OrderNotOpen(order.status);
+        if (block.timestamp < order.settleAfter) revert RefundWindowOpen();
+
+        address token = order.token;
+        uint256 amount = order.amount;
+        (uint256 fee, uint256 net) = splitAmount(amount, order.feeBps);
+        address to = payoutOf[merchant];
+        address feeTo = feeRecipient;
+
+        order.status = Status.Settled;
+        totalEscrowed[token] -= amount;
+
+        token.safeTransfer(to, net);
+        if (fee != 0) token.safeTransfer(feeTo, fee);
+        emit OrderSettled(merchant, orderId, to, net, feeTo, fee);
+    }
+
+    /// @notice The fee rounds down, so the merchant keeps any remainder and `fee + net == amount`.
+    function splitAmount(uint256 amount, uint16 bps)
+        public
+        pure
+        returns (uint256 fee, uint256 net)
+    {
+        fee = (amount * bps) / BPS;
+        net = amount - fee;
     }
 
     // -------------------------------------------------------------------------------------------
