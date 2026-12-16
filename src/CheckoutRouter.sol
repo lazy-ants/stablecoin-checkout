@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import {Admin} from "./access/Admin.sol";
+import {IAgentMandate} from "./interfaces/IAgentMandate.sol";
 import {IERC20} from "./interfaces/IERC20.sol";
 import {SafeTransfer} from "./libraries/SafeTransfer.sol";
 
@@ -40,6 +41,9 @@ contract CheckoutRouter is Admin {
     uint16 public feeBps;
     uint64 public refundWindow;
 
+    /// @notice The registry that authorises agent payments. Set once by the owner.
+    IAgentMandate public mandate;
+
     /// @notice Where a registered merchant's settled funds are sent. Zero means not registered.
     mapping(address merchant => address payout) public payoutOf;
 
@@ -69,6 +73,9 @@ contract CheckoutRouter is Admin {
     error RefundWindowClosed();
     error RefundWindowOpen();
     error NothingToSweep();
+    error MandateNotSet();
+    error MandateAlreadySet();
+    error MandateRouterMismatch();
 
     event MerchantRegistered(address indexed merchant, address indexed payout);
     event PayoutUpdated(address indexed merchant, address indexed payout);
@@ -90,6 +97,8 @@ contract CheckoutRouter is Admin {
         uint64 settleAfter
     );
 
+    event MandateSet(address indexed mandate);
+    event AgentPaid(address indexed agent, address indexed payer, bytes32 indexed orderKey);
     event FeeUpdated(uint16 previousBps, uint16 newBps);
     event FeeRecipientUpdated(address indexed previousRecipient, address indexed newRecipient);
     event MerchantFeeRecipientSet(address indexed merchant, address indexed recipient);
@@ -184,6 +193,24 @@ contract CheckoutRouter is Admin {
         whenNotPaused
     {
         _pay(msg.sender, merchant, orderId, token, amount);
+    }
+
+    /// @notice Pays an open order on `payer`'s behalf. The caller is the agent. The payer must have
+    /// granted the caller a mandate covering this token, merchant and amount, and must have
+    /// approved this contract for the token. The mandate is checked and charged before any funds
+    /// move, and a refund later returns the money to the payer, not to the agent.
+    function payAsAgent(
+        address payer,
+        address merchant,
+        bytes32 orderId,
+        address token,
+        uint256 amount
+    ) external nonReentrant whenNotPaused {
+        IAgentMandate registry = mandate;
+        if (address(registry) == address(0)) revert MandateNotSet();
+        registry.consume(payer, msg.sender, merchant, token, amount);
+        _pay(payer, merchant, orderId, token, amount);
+        emit AgentPaid(msg.sender, payer, orderKey(merchant, orderId));
     }
 
     function _pay(address payer, address merchant, bytes32 orderId, address token, uint256 amount)
@@ -284,6 +311,16 @@ contract CheckoutRouter is Admin {
         if (newRecipient == address(0)) revert ZeroAddress();
         emit FeeRecipientUpdated(feeRecipient, newRecipient);
         feeRecipient = newRecipient;
+    }
+
+    /// @notice Binds the mandate registry. One time only: swapping it later would let a new
+    /// registry authorise spending from existing approvals. The registry must name this router.
+    function setMandate(address registry) external onlyOwner {
+        if (address(mandate) != address(0)) revert MandateAlreadySet();
+        if (registry == address(0)) revert ZeroAddress();
+        if (IAgentMandate(registry).router() != address(this)) revert MandateRouterMismatch();
+        mandate = IAgentMandate(registry);
+        emit MandateSet(registry);
     }
 
     /// @notice Routes one merchant's fee to a different address. The zero address clears it.
