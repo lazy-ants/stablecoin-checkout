@@ -43,6 +43,10 @@ contract CheckoutRouter is Admin {
     /// @notice Where a registered merchant's settled funds are sent. Zero means not registered.
     mapping(address merchant => address payout) public payoutOf;
 
+    /// @notice Optional per-merchant fee recipient (for example a reseller). Only the owner sets it:
+    /// if merchants could set it themselves they could route the protocol fee to themselves.
+    mapping(address merchant => address recipient) public feeRecipientOverride;
+
     mapping(bytes32 key => Order) private _orders;
 
     /// @notice Sum of the funds held for paid, unsettled orders, per token.
@@ -64,6 +68,7 @@ contract CheckoutRouter is Admin {
     error Reentrancy();
     error RefundWindowClosed();
     error RefundWindowOpen();
+    error NothingToSweep();
 
     event MerchantRegistered(address indexed merchant, address indexed payout);
     event PayoutUpdated(address indexed merchant, address indexed payout);
@@ -85,6 +90,11 @@ contract CheckoutRouter is Admin {
         uint64 settleAfter
     );
 
+    event FeeUpdated(uint16 previousBps, uint16 newBps);
+    event FeeRecipientUpdated(address indexed previousRecipient, address indexed newRecipient);
+    event MerchantFeeRecipientSet(address indexed merchant, address indexed recipient);
+    event RefundWindowUpdated(uint64 previousWindow, uint64 newWindow);
+    event ExcessSwept(address indexed token, address indexed to, uint256 amount);
     event OrderRefunded(
         address indexed merchant, bytes32 indexed orderId, address indexed payer, uint256 amount
     );
@@ -238,7 +248,7 @@ contract CheckoutRouter is Admin {
         uint256 amount = order.amount;
         (uint256 fee, uint256 net) = splitAmount(amount, order.feeBps);
         address to = payoutOf[merchant];
-        address feeTo = feeRecipient;
+        address feeTo = feeRecipientFor(merchant);
 
         order.status = Status.Settled;
         totalEscrowed[token] -= amount;
@@ -259,8 +269,56 @@ contract CheckoutRouter is Admin {
     }
 
     // -------------------------------------------------------------------------------------------
+    // Owner controls
+    // -------------------------------------------------------------------------------------------
+
+    /// @notice Changes the fee charged on orders paid from now on. Orders already paid keep the
+    /// fee they were paid under.
+    function setFeeBps(uint16 newFeeBps) external onlyOwner {
+        if (newFeeBps > MAX_FEE_BPS) revert InvalidFee();
+        emit FeeUpdated(feeBps, newFeeBps);
+        feeBps = newFeeBps;
+    }
+
+    function setFeeRecipient(address newRecipient) external onlyOwner {
+        if (newRecipient == address(0)) revert ZeroAddress();
+        emit FeeRecipientUpdated(feeRecipient, newRecipient);
+        feeRecipient = newRecipient;
+    }
+
+    /// @notice Routes one merchant's fee to a different address. The zero address clears it.
+    function setMerchantFeeRecipient(address merchant, address recipient) external onlyOwner {
+        feeRecipientOverride[merchant] = recipient;
+        emit MerchantFeeRecipientSet(merchant, recipient);
+    }
+
+    /// @notice Changes the refund window for orders paid from now on.
+    function setRefundWindow(uint64 newWindow) external onlyOwner {
+        if (newWindow > MAX_REFUND_WINDOW) revert InvalidRefundWindow();
+        emit RefundWindowUpdated(refundWindow, newWindow);
+        refundWindow = newWindow;
+    }
+
+    /// @notice Recovers tokens that were sent to this contract by mistake. Only the amount above
+    /// what is escrowed for paid orders can move, so customer funds are never reachable.
+    function sweepExcess(address token, address to) external onlyOwner nonReentrant {
+        if (to == address(0)) revert ZeroAddress();
+        uint256 balance = IERC20(token).balanceOf(address(this));
+        uint256 escrowed = totalEscrowed[token];
+        uint256 excess = balance > escrowed ? balance - escrowed : 0;
+        if (excess == 0) revert NothingToSweep();
+        token.safeTransfer(to, excess);
+        emit ExcessSwept(token, to, excess);
+    }
+
+    // -------------------------------------------------------------------------------------------
     // Views
     // -------------------------------------------------------------------------------------------
+
+    function feeRecipientFor(address merchant) public view returns (address) {
+        address override_ = feeRecipientOverride[merchant];
+        return override_ == address(0) ? feeRecipient : override_;
+    }
 
     function orderKey(address merchant, bytes32 orderId) public pure returns (bytes32) {
         return keccak256(abi.encode(merchant, orderId));
